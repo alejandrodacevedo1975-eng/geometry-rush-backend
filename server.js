@@ -1,0 +1,207 @@
+// server.js
+// Backend de "Torneo Gamer - Geometry Rush"
+// -----------------------------------------
+// Este servidor:
+//  1) Recibe la confirmación de pago de ePayco (webhook) y genera un
+//     código de acceso de un solo uso.
+//  2) Deja que el juego valide ese código antes de dejar jugar.
+//  3) Recibe el resultado final de cada partida y lo valida contra
+//     reglas físicas del juego para evitar trampas.
+//  4) Expone un panel simple (protegido con clave) para que Alejandro
+//     vea el ranking y a quién debe pagarle el premio.
+//
+// MODO PRUEBA: mientras no tengas las credenciales reales de ePayco,
+// hay un endpoint /api/test/generar-codigo que simula un pago exitoso.
+// Ese endpoint queda deshabilitado automáticamente en cuanto se
+// configure ADMIN_SECRET y NODE_ENV=production, para que nadie más
+// pueda generar códigos gratis en el juego real.
+
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const crypto = require('crypto');
+const { readDb, withDb } = require('./db');
+const { validateResult } = require('./gameRules');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: true })); // ePayco envía form-urlencoded
+
+const PORT = process.env.PORT || 3000;
+const ADMIN_SECRET = process.env.ADMIN_SECRET || 'cambia-esto-ya';
+const TEST_MODE_ENABLED = process.env.NODE_ENV !== 'production';
+
+const ENTRY_PRICE = 5000;
+const GOAL_PRIZE = 25000;
+
+function genCode() {
+  return crypto.randomBytes(4).toString('hex').toUpperCase(); // ej: "A1B2C3D4"
+}
+
+function requireAdmin(req, res, next) {
+  const secret = req.headers['x-admin-secret'] || req.query.secret;
+  if (secret !== ADMIN_SECRET) {
+    return res.status(401).json({ error: 'no_autorizado' });
+  }
+  next();
+}
+
+// ---------------------------------------------------------------------
+// Salud del servicio (para verificar que Zeabur lo tiene corriendo bien)
+// ---------------------------------------------------------------------
+app.get('/health', (req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+
+// ---------------------------------------------------------------------
+// [MODO PRUEBA] Genera un código sin necesidad de pago real.
+// Se deshabilita solo si NODE_ENV=production, para no dejarlo activo
+// por accidente cuando el juego ya esté cobrando en serio.
+// ---------------------------------------------------------------------
+app.post('/api/test/generar-codigo', async (req, res) => {
+  if (!TEST_MODE_ENABLED) {
+    return res.status(403).json({ error: 'modo_prueba_deshabilitado' });
+  }
+  const code = genCode();
+  await withDb((data) => {
+    data.codes.push({
+      code,
+      createdAt: new Date().toISOString(),
+      used: false,
+      usedAt: null,
+      source: 'test',
+      nequi: req.body.nequi || null,
+    });
+  });
+  res.json({ code });
+});
+
+// ---------------------------------------------------------------------
+// Webhook de ePayco: se llama automáticamente cuando un pago se
+// confirma. Aquí generamos el código de acceso real.
+//
+// NOTA: cuando tengas las credenciales de ePayco, esta URL
+// (https://tu-backend.zeabur.app/api/epayco/webhook) se configura en
+// el dashboard de ePayco como "URL de confirmación". La validación de
+// firma (x-signature) se agrega aquí una vez tengas las claves, para
+// asegurarnos de que la notificación viene realmente de ePayco y no de
+// alguien haciéndose pasar por ellos.
+// ---------------------------------------------------------------------
+app.post('/api/epayco/webhook', async (req, res) => {
+  const payload = req.body;
+
+  // TODO cuando haya credenciales reales: validar la firma de ePayco
+  // (x_signature) usando la Private Key, para confirmar que la
+  // notificación es legítima y no fue falsificada por alguien más.
+
+  const estado = payload.x_transaction_state || payload.x_response;
+  const valor = Number(payload.x_amount || 0);
+  const nequi = payload.x_extra1 || null; // el número de Nequi del jugador, se envía como dato extra en el checkout
+
+  if (estado !== 'Aceptada' && estado !== 'Accepted') {
+    return res.json({ ok: true, ignored: true, reason: 'pago_no_aprobado' });
+  }
+  if (valor < ENTRY_PRICE) {
+    return res.json({ ok: true, ignored: true, reason: 'monto_insuficiente' });
+  }
+
+  const code = genCode();
+  await withDb((data) => {
+    data.codes.push({
+      code,
+      createdAt: new Date().toISOString(),
+      used: false,
+      usedAt: null,
+      source: 'epayco',
+      epaycoRef: payload.x_ref_payco || null,
+      nequi,
+    });
+  });
+
+  // ePayco espera una respuesta 200 para saber que recibiste la notificación
+  res.json({ ok: true, code });
+});
+
+// ---------------------------------------------------------------------
+// El juego llama esto antes de dejar jugar, para saber si el código
+// es válido y no se ha usado todavía.
+// ---------------------------------------------------------------------
+app.post('/api/canjear-codigo', async (req, res) => {
+  const { code } = req.body;
+  if (!code) return res.status(400).json({ valid: false, reason: 'falta_codigo' });
+
+  const result = await withDb((data) => {
+    const entry = data.codes.find((c) => c.code === code.toUpperCase());
+    if (!entry) return { valid: false, reason: 'codigo_no_existe' };
+    if (entry.used) return { valid: false, reason: 'codigo_ya_usado' };
+    entry.used = true;
+    entry.usedAt = new Date().toISOString();
+    return { valid: true, nequi: entry.nequi };
+  });
+
+  res.json(result);
+});
+
+// ---------------------------------------------------------------------
+// El juego llama esto al terminar la partida (Game Over o Victoria)
+// ---------------------------------------------------------------------
+app.post('/api/resultado', async (req, res) => {
+  const { code, elapsedSeconds, distance, reachedGoal, nequi } = req.body;
+
+  if (!code) return res.status(400).json({ ok: false, reason: 'falta_codigo' });
+
+  const check = validateResult({ elapsedSeconds, distance, reachedGoal });
+  if (!check.valid) {
+    await withDb((data) => {
+      data.results.push({
+        code, elapsedSeconds, distance, reachedGoal,
+        valid: false, reason: check.reason,
+        nequi: nequi || null,
+        submittedAt: new Date().toISOString(),
+      });
+    });
+    return res.json({ ok: false, reason: check.reason });
+  }
+
+  await withDb((data) => {
+    data.results.push({
+      code, elapsedSeconds, distance, reachedGoal: !!reachedGoal,
+      valid: true, reason: null,
+      nequi: nequi || null,
+      submittedAt: new Date().toISOString(),
+    });
+  });
+
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------
+// PANEL ADMIN (protegido con clave) — para que Alejandro vea quién
+// ganó y a quién debe pagarle.
+// ---------------------------------------------------------------------
+app.get('/api/admin/resultados', requireAdmin, (req, res) => {
+  const data = readDb();
+  const validos = data.results.filter((r) => r.valid);
+  const ganadores = validos.filter((r) => r.reachedGoal);
+  res.json({
+    total_partidas: data.results.length,
+    partidas_validas: validos.length,
+    partidas_rechazadas: data.results.length - validos.length,
+    ganadores_hoy: ganadores.map((g) => ({
+      nequi: g.nequi,
+      distancia: g.distance,
+      tiempo: g.elapsedSeconds,
+      fecha: g.submittedAt,
+    })),
+    premio_por_ganador: ganadores.length > 0 ? Math.round(25000 / ganadores.length) : 0,
+  });
+});
+
+app.get('/api/admin/codigos', requireAdmin, (req, res) => {
+  const data = readDb();
+  res.json(data.codes);
+});
+
+app.listen(PORT, () => {
+  console.log(`Servidor corriendo en puerto ${PORT}`);
+  console.log(`Modo prueba: ${TEST_MODE_ENABLED ? 'ACTIVADO ⚠️  (desactivar en producción)' : 'desactivado'}`);
+});
