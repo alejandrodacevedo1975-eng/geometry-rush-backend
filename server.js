@@ -75,6 +75,33 @@ app.post('/api/test/generar-codigo', async (req, res) => {
   res.json({ code });
 });
 
+// Versión GET: se puede abrir directo escribiendo la URL en el navegador,
+// sin necesitar botones ni JavaScript. Solo para pruebas mientras no hay
+// pagos reales configurados.
+app.get('/api/test/generar-codigo', async (req, res) => {
+  if (!TEST_MODE_ENABLED) {
+    return res.status(403).send('<h1>Modo prueba deshabilitado</h1>');
+  }
+  const code = genCode();
+  await withDb((data) => {
+    data.codes.push({
+      code,
+      createdAt: new Date().toISOString(),
+      used: false,
+      usedAt: null,
+      source: 'test-get',
+      nequi: null,
+    });
+  });
+  res.send(`
+    <html><body style="background:#0a0a12;color:#fff;font-family:monospace;text-align:center;padding-top:80px;">
+      <h1>Código de prueba generado</h1>
+      <p style="font-size:32px;color:#00ffcc;">${code}</p>
+      <p>Cópialo y pégalo en el juego.</p>
+    </body></html>
+  `);
+});
+
 // ---------------------------------------------------------------------
 // Webhook de ePayco: se llama automáticamente cuando un pago se
 // confirma. Aquí generamos el código de acceso real.
