@@ -68,6 +68,7 @@ app.post('/api/test/generar-codigo', async (req, res) => {
       createdAt: new Date().toISOString(),
       used: false,
       usedAt: null,
+      attemptsRemaining: 2,
       source: 'test',
       nequi: req.body.nequi || null,
     });
@@ -89,6 +90,7 @@ app.get('/api/test/generar-codigo', async (req, res) => {
       createdAt: new Date().toISOString(),
       used: false,
       usedAt: null,
+      attemptsRemaining: 2,
       source: 'test-get',
       nequi: null,
     });
@@ -138,6 +140,7 @@ app.post('/api/epayco/webhook', async (req, res) => {
       createdAt: new Date().toISOString(),
       used: false,
       usedAt: null,
+      attemptsRemaining: 2,
       source: 'epayco',
       epaycoRef: payload.x_ref_payco || null,
       nequi,
@@ -159,10 +162,17 @@ app.post('/api/canjear-codigo', async (req, res) => {
   const result = await withDb((data) => {
     const entry = data.codes.find((c) => c.code === code.toUpperCase());
     if (!entry) return { valid: false, reason: 'codigo_no_existe' };
-    if (entry.used) return { valid: false, reason: 'codigo_ya_usado' };
-    entry.used = true;
-    entry.usedAt = new Date().toISOString();
-    return { valid: true, nequi: entry.nequi };
+    // Compatibilidad con códigos viejos que no tenían este campo
+    if (entry.attemptsRemaining === undefined) {
+      entry.attemptsRemaining = entry.used ? 0 : 2;
+    }
+    if (entry.attemptsRemaining <= 0) return { valid: false, reason: 'codigo_ya_usado' };
+
+    entry.attemptsRemaining -= 1;
+    entry.usedAt = entry.usedAt || new Date().toISOString();
+    if (entry.attemptsRemaining <= 0) entry.used = true;
+
+    return { valid: true, nequi: entry.nequi, attemptsRemaining: entry.attemptsRemaining };
   });
 
   res.json(result);
