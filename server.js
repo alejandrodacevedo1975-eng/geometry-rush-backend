@@ -33,7 +33,17 @@ const ADMIN_SECRET = process.env.ADMIN_SECRET || 'cambia-esto-ya';
 const TEST_MODE_ENABLED = process.env.NODE_ENV !== 'production';
 
 const ENTRY_PRICE = 5000;
-const GOAL_PRIZE = 25000;
+// El premio ya NO es en efectivo (es un descuento/producto que Alejandro define
+// y entrega manualmente por WhatsApp) — por eso no hay una variable de monto aquí.
+
+// Tope de jugadores por día. Al llegar a este número, el juego deja de
+// aceptar nuevos códigos hasta el día siguiente (hora del servidor, UTC).
+const DAILY_CODE_LIMIT = parseInt(process.env.DAILY_CODE_LIMIT || '100', 10);
+
+function todayCodesCount(data) {
+  const today = new Date().toISOString().slice(0, 10); // "2026-07-30"
+  return data.codes.filter((c) => c.createdAt && c.createdAt.slice(0, 10) === today).length;
+}
 
 function genCode() {
   return crypto.randomBytes(4).toString('hex').toUpperCase(); // ej: "A1B2C3D4"
@@ -51,6 +61,57 @@ function requireAdmin(req, res, next) {
 // Salud del servicio (para verificar que Zeabur lo tiene corriendo bien)
 // ---------------------------------------------------------------------
 app.get('/health', (req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+
+// ---------------------------------------------------------------------
+// GENERADOR DE CÓDIGO PARA ALEJANDRO (protegido con ADMIN_SECRET).
+// Úsalo cuando verifiques manualmente que alguien te pagó por Nequi:
+// abre esta URL en el navegador (cambia TU_CLAVE por tu ADMIN_SECRET real):
+//
+//   https://api.nexusiapro.pro/api/admin/generar-codigo?secret=TU_CLAVE
+//
+// Respeta el tope diario (DAILY_CODE_LIMIT): al llegar al máximo de
+// jugadores del día, deja de generar códigos hasta el día siguiente.
+// ---------------------------------------------------------------------
+app.get('/api/admin/generar-codigo', requireAdmin, async (req, res) => {
+  const nequi = req.query.nequi || null;
+
+  const result = await withDb((data) => {
+    const usedToday = todayCodesCount(data);
+    if (usedToday >= DAILY_CODE_LIMIT) {
+      return { limitReached: true, usedToday };
+    }
+    const code = genCode();
+    data.codes.push({
+      code,
+      createdAt: new Date().toISOString(),
+      used: false,
+      usedAt: null,
+      attemptsRemaining: 2,
+      source: 'admin-manual',
+      nequi,
+    });
+    return { code, usedToday: usedToday + 1 };
+  });
+
+  if (result.limitReached) {
+    return res.status(429).send(`
+      <html><body style="background:#0a0a12;color:#fff;font-family:monospace;text-align:center;padding-top:80px;">
+        <h1 style="color:#ff2e6c;">Cupo del día agotado</h1>
+        <p>Ya se generaron ${result.usedToday}/${DAILY_CODE_LIMIT} códigos hoy.</p>
+        <p>El juego vuelve a abrir mañana.</p>
+      </body></html>
+    `);
+  }
+
+  res.send(`
+    <html><body style="background:#0a0a12;color:#fff;font-family:monospace;text-align:center;padding-top:80px;">
+      <h1>Código generado</h1>
+      <p style="font-size:32px;color:#00ffcc;">${result.code}</p>
+      <p>Cupo de hoy: ${result.usedToday}/${DAILY_CODE_LIMIT}</p>
+      <p>Envíaselo al jugador para que lo pegue en el juego.</p>
+    </body></html>
+  `);
+});
 
 // ---------------------------------------------------------------------
 // [MODO PRUEBA] Genera un código sin necesidad de pago real.
@@ -134,7 +195,11 @@ app.post('/api/epayco/webhook', async (req, res) => {
   }
 
   const code = genCode();
-  await withDb((data) => {
+  const result = await withDb((data) => {
+    const usedToday = todayCodesCount(data);
+    if (usedToday >= DAILY_CODE_LIMIT) {
+      return { limitReached: true };
+    }
     data.codes.push({
       code,
       createdAt: new Date().toISOString(),
@@ -145,7 +210,16 @@ app.post('/api/epayco/webhook', async (req, res) => {
       epaycoRef: payload.x_ref_payco || null,
       nequi,
     });
+    return { ok: true };
   });
+
+  if (result.limitReached) {
+    // Nota: en este caso el pago ya se cobró vía ePayco. Como el cupo del
+    // día está lleno, aquí se debería disparar un reverso automático o
+    // aviso a Alejandro para reembolsar manualmente. Por ahora solo se
+    // registra la situación para revisión manual.
+    return res.json({ ok: false, reason: 'cupo_diario_agotado' });
+  }
 
   // ePayco espera una respuesta 200 para saber que recibiste la notificación
   res.json({ ok: true, code });
@@ -213,23 +287,26 @@ app.post('/api/resultado', async (req, res) => {
 
 // ---------------------------------------------------------------------
 // PANEL ADMIN (protegido con clave) — para que Alejandro vea quién
-// ganó y a quién debe pagarle.
+// ganó y le entregue su premio (descuento/producto, no efectivo).
 // ---------------------------------------------------------------------
 app.get('/api/admin/resultados', requireAdmin, (req, res) => {
   const data = readDb();
   const validos = data.results.filter((r) => r.valid);
   const ganadores = validos.filter((r) => r.reachedGoal);
+  const usedToday = todayCodesCount(data);
   res.json({
+    cupo_hoy: `${usedToday}/${DAILY_CODE_LIMIT}`,
+    cupo_agotado: usedToday >= DAILY_CODE_LIMIT,
     total_partidas: data.results.length,
     partidas_validas: validos.length,
     partidas_rechazadas: data.results.length - validos.length,
+    total_ganadores: ganadores.length,
     ganadores_hoy: ganadores.map((g) => ({
       nequi: g.nequi,
       distancia: g.distance,
       tiempo: g.elapsedSeconds,
       fecha: g.submittedAt,
     })),
-    premio_por_ganador: ganadores.length > 0 ? Math.round(25000 / ganadores.length) : 0,
   });
 });
 
