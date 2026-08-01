@@ -38,7 +38,7 @@ const ENTRY_PRICE = 5000;
 
 // Tope de jugadores por día. Al llegar a este número, el juego deja de
 // aceptar nuevos códigos hasta el día siguiente (hora del servidor, UTC).
-const DAILY_CODE_LIMIT = parseInt(process.env.DAILY_CODE_LIMIT || '100', 10);
+const DAILY_CODE_LIMIT = parseInt(process.env.DAILY_CODE_LIMIT || '50', 10);
 
 function todayCodesCount(data) {
   const today = new Date().toISOString().slice(0, 10); // "2026-07-30"
@@ -61,6 +61,22 @@ function requireAdmin(req, res, next) {
 // Salud del servicio (para verificar que Zeabur lo tiene corriendo bien)
 // ---------------------------------------------------------------------
 app.get('/health', (req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+
+// ---------------------------------------------------------------------
+// Cupos disponibles hoy (público, sin necesitar clave — solo informativo,
+// no revela nada sensible). El juego lo consulta para mostrar
+// "Cupos disponibles hoy: X/Y" en la pantalla de inicio.
+// ---------------------------------------------------------------------
+app.get('/api/cupos', (req, res) => {
+  const data = readDb();
+  const usedToday = todayCodesCount(data);
+  res.json({
+    usados: usedToday,
+    limite: DAILY_CODE_LIMIT,
+    disponibles: Math.max(0, DAILY_CODE_LIMIT - usedToday),
+    agotado: usedToday >= DAILY_CODE_LIMIT,
+  });
+});
 
 // ---------------------------------------------------------------------
 // GENERADOR DE CÓDIGO PARA ALEJANDRO (protegido con ADMIN_SECRET).
