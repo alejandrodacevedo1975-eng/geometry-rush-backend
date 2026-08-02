@@ -331,6 +331,141 @@ app.get('/api/admin/codigos', requireAdmin, (req, res) => {
   res.json(data.codes);
 });
 
+// ---------------------------------------------------------------------
+// SISTEMA DE SOLICITUDES: el jugador toca "Ya pagué" en el juego, se
+// crea una solicitud pendiente. Alejandro la ve y aprueba desde su
+// panel (con un toque, desde el celular). En cuanto la aprueba, la
+// página del jugador (que sigue consultando el estado automáticamente)
+// recibe su código sin que nadie le escriba nada.
+//
+// Las solicitudes pendientes vencen a los 15 minutos si nadie las
+// aprueba, para no acumular basura ni dejar botones "cargando" eternos.
+// ---------------------------------------------------------------------
+const REQUEST_EXPIRY_MS = 15 * 60 * 1000;
+
+function genRequestId() {
+  return crypto.randomBytes(6).toString('hex');
+}
+
+// El jugador toca "Ya pagué" → crea la solicitud
+app.post('/api/solicitud', async (req, res) => {
+  const id = await withDb((data) => {
+    const reqId = genRequestId();
+    data.requests.push({
+      id: reqId,
+      status: 'pending', // pending | approved | rejected | expired
+      code: null,
+      createdAt: new Date().toISOString(),
+    });
+    return reqId;
+  });
+  res.json({ requestId: id });
+});
+
+// La página del jugador consulta esto cada pocos segundos
+app.get('/api/solicitud/:id', (req, res) => {
+  const data = readDb();
+  const entry = data.requests.find((r) => r.id === req.params.id);
+  if (!entry) return res.status(404).json({ status: 'no_existe' });
+
+  if (entry.status === 'pending') {
+    const ageMs = Date.now() - new Date(entry.createdAt).getTime();
+    if (ageMs > REQUEST_EXPIRY_MS) {
+      return res.json({ status: 'expired' });
+    }
+  }
+
+  if (entry.status === 'approved') {
+    return res.json({ status: 'approved', code: entry.code, attemptsRemaining: 2 });
+  }
+  res.json({ status: entry.status });
+});
+
+// Alejandro ve las solicitudes pendientes (protegido con su clave)
+app.get('/api/admin/solicitudes', requireAdmin, (req, res) => {
+  const data = readDb();
+  const now = Date.now();
+  const pendientes = data.requests
+    .filter((r) => r.status === 'pending' && (now - new Date(r.createdAt).getTime()) <= REQUEST_EXPIRY_MS)
+    .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+  const secret = req.query.secret;
+  const filas = pendientes.map((r) => {
+    const minutosEspera = Math.floor((now - new Date(r.createdAt).getTime()) / 60000);
+    return `
+      <div style="border:1px solid #333; border-radius:8px; padding:14px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center;">
+        <div>
+          <div style="font-size:14px; color:#888;">Solicitud ${r.id}</div>
+          <div style="font-size:12px; color:#666;">Esperando hace ${minutosEspera} min</div>
+        </div>
+        <a href="/api/admin/aprobar/${r.id}?secret=${secret}"
+           style="background:#00ffcc; color:#001008; font-weight:bold; padding:10px 18px; border-radius:6px; text-decoration:none;">
+          ✅ APROBAR
+        </a>
+      </div>
+    `;
+  }).join('') || '<p style="color:#666;">No hay solicitudes pendientes por ahora.</p>';
+
+  res.send(`
+    <html><head><meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="refresh" content="15">
+    </head>
+    <body style="background:#0a0a12; color:#fff; font-family:monospace; padding:20px;">
+      <h1>Solicitudes pendientes</h1>
+      <p style="color:#888; font-size:13px;">Se actualiza sola cada 15 segundos. Verifica el pago en tu Nequi antes de aprobar.</p>
+      ${filas}
+    </body></html>
+  `);
+});
+
+// Alejandro aprueba una solicitud específica (un toque desde el panel)
+app.get('/api/admin/aprobar/:id', requireAdmin, async (req, res) => {
+  const result = await withDb((data) => {
+    const entry = data.requests.find((r) => r.id === req.params.id);
+    if (!entry) return { error: 'solicitud_no_existe' };
+    if (entry.status !== 'pending') return { error: 'ya_procesada' };
+
+    const usedToday = todayCodesCount(data);
+    if (usedToday >= DAILY_CODE_LIMIT) {
+      entry.status = 'rejected';
+      return { error: 'cupo_diario_agotado' };
+    }
+
+    const code = genCode();
+    data.codes.push({
+      code,
+      createdAt: new Date().toISOString(),
+      used: false,
+      usedAt: null,
+      attemptsRemaining: 2,
+      source: 'admin-solicitud',
+      nequi: null,
+    });
+    entry.status = 'approved';
+    entry.code = code;
+    return { ok: true, code };
+  });
+
+  const secret = req.query.secret;
+  if (result.error) {
+    return res.send(`
+      <html><body style="background:#0a0a12;color:#fff;font-family:monospace;text-align:center;padding-top:60px;">
+        <h1 style="color:#ff2e6c;">${result.error}</h1>
+        <a href="/api/admin/solicitudes?secret=${secret}" style="color:#00ffcc;">← Volver a solicitudes</a>
+      </body></html>
+    `);
+  }
+
+  res.send(`
+    <html><body style="background:#0a0a12;color:#fff;font-family:monospace;text-align:center;padding-top:60px;">
+      <h1 style="color:#00ffcc;">✅ Aprobado</h1>
+      <p style="font-size:28px;">${result.code}</p>
+      <p style="color:#888;">El jugador ya lo está recibiendo en su pantalla.</p>
+      <a href="/api/admin/solicitudes?secret=${secret}" style="color:#00ffcc;">← Ver más solicitudes</a>
+    </body></html>
+  `);
+});
+
 app.listen(PORT, () => {
   console.log(`Servidor corriendo en puerto ${PORT}`);
   console.log(`Modo prueba: ${TEST_MODE_ENABLED ? 'ACTIVADO ⚠️  (desactivar en producción)' : 'desactivado'}`);
