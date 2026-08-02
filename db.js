@@ -21,18 +21,20 @@ let writeQueue = Promise.resolve();
 
 function loadRaw() {
   if (!fs.existsSync(DB_PATH)) {
-    const initial = { codes: [], results: [] };
+    const initial = { codes: [], results: [], requests: [] };
     fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2));
     return initial;
   }
   const raw = fs.readFileSync(DB_PATH, 'utf-8');
   try {
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    if (!parsed.requests) parsed.requests = []; // compatibilidad con datos viejos
+    return parsed;
   } catch (e) {
     // Si el archivo se corrompió por algún motivo, no perdemos todo:
     // hacemos un respaldo y arrancamos de nuevo.
     fs.copyFileSync(DB_PATH, DB_PATH + '.corrupt-' + Date.now());
-    const initial = { codes: [], results: [] };
+    const initial = { codes: [], results: [], requests: [] };
     fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2));
     return initial;
   }
